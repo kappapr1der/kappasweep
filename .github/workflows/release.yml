@@ -66,6 +66,12 @@ jobs:
             Write-Host "OK $($_.Name)"
           }
 
+      - name: Test cleanup policy with isolated fixtures
+        shell: powershell
+        run: |
+          .\tests\cache-policy.ps1
+          .\tests\nvidia-installer-cache.ps1
+
       - name: Build release zip
         shell: pwsh
         run: |

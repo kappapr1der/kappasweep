@@ -18,7 +18,7 @@ namespace KappaSweepLauncher;
 
 public partial class MainWindow : Window
 {
-    private const string Version = "1.3.3";
+    private const string Version = "1.3.4";
     private const long WorkingSetLimitBytes = 1536L * 1024 * 1024;
     private static readonly HttpClient UpdateClient = new() { Timeout = TimeSpan.FromSeconds(8) };
 
@@ -66,7 +66,7 @@ public partial class MainWindow : Window
     {
         var expected = new[]
         {
-            "cleanup-windows.ps1", "kappasweep-config.json", "space-hog-report.ps1",
+            "cleanup-windows.ps1", "cache-policy.ps1", "kappasweep-config.json", "space-hog-report.ps1",
             "system-maintenance-check.ps1", "install-scheduled-cleanup.ps1", "nvidia-installer-cache.ps1"
         };
         var engineIsValid = expected.All(file => File.Exists(Path.Combine(engineRoot, file)))
@@ -449,11 +449,15 @@ public partial class MainWindow : Window
         OverviewText.Text = $"Профиль: {GetString(_config, "defaultProfile", "Safe")}. Включено переключателей: {enabled}. Все операции выполняются в отдельном контролируемом процессе.";
         var automation = GetObject(_config, "automation");
         var standardFreeGb = GetInt(automation, "standardFreeGB", 50);
+        var deepFreeGb = GetInt(automation, "deepFreeGB", 0);
         var emergencyFreeGb = GetInt(automation, "emergencyFreeGB", 30);
         var lightAge = GetInt(automation, "lightCacheOlderThanDays", 7);
         var standardAge = GetInt(automation, "standardCacheOlderThanDays", 3);
-        AutomationText.Text = $"Автополитика: до {standardFreeGb} ГБ - кэш старше {lightAge} дн.; до {emergencyFreeGb} ГБ - старше {standardAge} дн.; ниже {emergencyFreeGb} ГБ - экстренный режим.";
+        var deepText = deepFreeGb > emergencyFreeGb ? $"Ниже {deepFreeGb} ГиБ: глубокая очистка кэшей. " : "";
+        AutomationText.Text = $"Лёгкая очистка: кэш старше {lightAge} дн. Ниже {standardFreeGb} ГиБ: старше {standardAge} дн. {deepText}Ниже {emergencyFreeGb} ГиБ: экстренный режим.";
         ScheduleText.Text = $"Pressure Guard: каждые {GetInt(schedule, "guardEveryHours", 3)} ч. с {GetString(schedule, "guardStart", "00:15")}. Deep Weekly: {GetString(schedule, "deepDay", "Sunday")} в {GetString(schedule, "deepWeekly", "03:20")}.";
+        if (GetBool(automation, "retryClosedApps", false))
+            ScheduleText.Text += " Проверка отложенных кэшей: каждые 10 минут.";
         LastRunText.Text = GetLatestCleanupText();
     }
 
@@ -523,6 +527,7 @@ public partial class MainWindow : Window
 
     private void RefreshHistorySummary()
     {
+        GrowthText.Text = ReadFolderGrowth();
         HistoryBarsPanel.Children.Clear();
         var now = DateTime.Today;
         var history = ReadCleanupHistory()
@@ -582,6 +587,39 @@ public partial class MainWindow : Window
         HistoryCategoriesText.Text = categories.Length == 0
             ? "Крупных категорий в истории пока нет."
             : "Больше всего освобождалось: " + string.Join(", ", categories) + ".";
+    }
+
+    private string ReadFolderGrowth()
+    {
+        if (!GetBool(GetObject(_config, "automation"), "trackFolderGrowth", false)) return "";
+        const string waiting = "Рост папок: пока нет двух сопоставимых замеров.";
+        try
+        {
+            var logDir = GetString(GetObject(_config, "paths"), "logDir", "");
+            if (string.IsNullOrWhiteSpace(logDir))
+                logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "CodexWindowsCleanup", "Logs");
+            else
+                logDir = Path.GetFullPath(Environment.ExpandEnvironmentVariables(logDir), _engineRoot);
+            var file = new FileInfo(Path.Combine(logDir, "folder-growth.jsonl"));
+            if (!file.Exists || file.Length > 4 * 1024 * 1024) return waiting;
+            var lines = File.ReadLines(file.FullName).TakeLast(240).ToArray();
+            if (lines.Length < 2) return waiting;
+            var latest = JsonNode.Parse(lines[^1])!;
+            var end = latest["utc"]!.GetValue<DateTime>().ToLocalTime();
+            var start = end;
+            var first = latest;
+            foreach (var line in lines.Reverse().Skip(1))
+            {
+                var previous = JsonNode.Parse(line)!;
+                var time = previous["utc"]!.GetValue<DateTime>().ToLocalTime();
+                first = previous;
+                start = time;
+                if (end - start >= TimeSpan.FromDays(1)) break;
+            }
+            return $"С {start:dd.MM HH:mm} по {end:dd.MM HH:mm} (до очистки)\n" +
+                LocalReports.CompareGrowth(first, latest);
+        }
+        catch (Exception) { return waiting; }
     }
 
     private IEnumerable<CleanupHistoryEntry> ReadCleanupHistory()

@@ -21,6 +21,9 @@
   },
   "automation": {
     "standardFreeGB": 50,
+    "deepFreeGB": 0,
+    "retryClosedApps": false,
+    "trackFolderGrowth": true,
     "emergencyFreeGB": 30,
     "lightCacheOlderThanDays": 7,
     "standardCacheOlderThanDays": 3,

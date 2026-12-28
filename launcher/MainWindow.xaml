@@ -262,6 +262,7 @@
                         <TextBlock x:Name="HistorySummaryText" Text="История загрузится после первого запуска." TextWrapping="Wrap" Foreground="#5A6B72" Margin="0,7,0,0" />
                         <StackPanel x:Name="HistoryBarsPanel" Orientation="Horizontal" Height="92" Margin="0,8,0,2" VerticalAlignment="Bottom" />
                         <TextBlock x:Name="HistoryCategoriesText" TextWrapping="Wrap" Foreground="#5A6B72" Margin="0,4,0,16" />
+                        <TextBlock x:Name="GrowthText" TextWrapping="Wrap" Foreground="#193842" Margin="0,0,0,12" />
                       </StackPanel>
                     </Expander>
                   </StackPanel>

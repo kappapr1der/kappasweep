@@ -12,6 +12,31 @@ internal sealed record ReportView(string Summary, IReadOnlyList<ReportRow> Rows,
 
 internal static class LocalReports
 {
+    public static string CompareGrowth(JsonNode first, JsonNode latest)
+    {
+        // Older reports have no drive field. All recorded paths belong to the monitored drive.
+        static string? Drive(JsonNode row) => row["drive"]?.GetValue<string>() ??
+            Path.GetPathRoot(row["sizes"]!.AsObject().First().Key)?.TrimEnd('\\');
+        var drive = Drive(latest);
+        if (string.IsNullOrEmpty(drive) || !string.Equals(Drive(first), drive, StringComparison.OrdinalIgnoreCase))
+            return "Для сравнения нужны два замера одного диска.";
+
+        var before = first["free"]!.GetValue<long>();
+        var after = latest["free"]!.GetValue<long>();
+        var delta = after - before;
+        var sign = delta < 0 ? "−" : delta > 0 ? "+" : "";
+        var old = first["sizes"]!.AsObject();
+        var changes = latest["sizes"]!.AsObject()
+            .Where(pair => old.ContainsKey(pair.Key))
+            .Select(pair => (Path: pair.Key, Bytes: pair.Value!.GetValue<long>() - old[pair.Key]!.GetValue<long>()))
+            .Where(row => row.Bytes >= 1024 * 1024)
+            .OrderByDescending(row => row.Bytes).Take(5)
+            .Select(row => $"+{Size(row.Bytes)}  {row.Path}");
+        return $"{drive} Свободно: {Size(before)} → {Size(after)} ({sign}{Size(Math.Abs(delta))})\n" +
+            "Рост отслеживаемых папок (не весь диск):\n" +
+            string.Join("\n", changes.DefaultIfEmpty("Среди сопоставимых папок нет роста от 1 МиБ."));
+    }
+
     public static IReadOnlyList<LocalFile> Find(IEnumerable<string> folders, bool reports)
     {
         var files = new List<FileInfo>();

@@ -59,6 +59,13 @@ try
         {"schemaVersion":1,"kind":"cleanup","mode":"Analyze","profile":"Safe","totalBytes":1073741824,"totalItems":2,"results":[{"Label":"Кэш Spotify","Bytes":1073741824,"Status":"would clean","Path":"D:\\Music"}],"tips":["Закрой приложение."]}
         """, new UTF8Encoding(true));
     var report = LocalReports.Read(jsonPath);
+    var earlier = JsonNode.Parse("""{"free":10737418240,"sizes":{"C:\\Temp":1048576,"C:\\Other":100}}""")!;
+    var later = JsonNode.Parse("""{"drive":"C:","free":8589934592,"sizes":{"C:\\Temp":3145728,"C:\\New":90000000}}""")!;
+    var growth = LocalReports.CompareGrowth(earlier, later);
+    Check(growth.Contains("−" + LocalReports.Size(2L << 30)) && growth.Contains("+" + LocalReports.Size(2L << 20))
+        && growth.Contains(@"C:\Temp") && !growth.Contains(@"C:\New"), "drive loss independent of sampled folder growth");
+    later["drive"] = "D:";
+    Check(!LocalReports.CompareGrowth(earlier, later).Contains("→"), "never compare free space across drives");
     Check(report.Rows.Count == 1 && report.Rows[0].Label == "Кэш Spotify", "UTF-8 BOM report and Cyrillic");
     Check(report.Rows[0].Status == "Можно очистить" && report.Summary.Contains("Можно освободить"), "analysis not presented as deletion");
     Check(report.Summary.Contains("Закрой приложение."), "retry hints shown");

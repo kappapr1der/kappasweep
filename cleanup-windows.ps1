@@ -5,6 +5,8 @@ param(
     [switch]$Analyze,
     [switch]$SmartGuard,
     [switch]$ScheduledGuard,
+    [switch]$RetryClosedApps,
+    [switch]$AppCachesOnly,
     [switch]$AggressiveSafe,
     [switch]$CleanBrowserCaches,
     [switch]$CleanAppCaches,
@@ -46,7 +48,7 @@ if (Test-Path -LiteralPath $encodingHelper -PathType Leaf) {
     . $encodingHelper
 }
 
-$script:KappaSweepVersion = "1.3.3"
+$script:KappaSweepVersion = "1.3.4"
 $script:DeletedBytes = [int64]0
 $script:DeletedItems = 0
 $script:PotentialBytes = [int64]0
@@ -64,8 +66,11 @@ $script:PerDriveThresholds = $null
 $script:LastGuardSnapshot = $null
 $script:SmartGuardTier = ""
 $script:ScheduledGuardStatePath = ""
+$script:RetryEnabled = $false
+$script:TrackGrowth = $false
 $script:SmartGuardSettings = [pscustomobject]@{
     StandardFreeGB                = 50
+    DeepFreeGB                    = 0
     EmergencyFreeGB               = 30
     LightCacheOlderThanDays       = 7
     StandardCacheOlderThanDays    = 3
@@ -206,7 +211,7 @@ function Test-ExcludedPath {
     }
 
     foreach ($excluded in $script:ExcludedPaths) {
-        if ($candidate -ieq $excluded -or $candidate.StartsWith("$excluded\\", [StringComparison]::OrdinalIgnoreCase)) {
+        if ($candidate -ieq $excluded -or $candidate.StartsWith("$excluded\", [StringComparison]::OrdinalIgnoreCase)) {
             return $true
         }
     }
@@ -361,7 +366,10 @@ if ($null -ne $config) {
     $script:PerDriveThresholds = Get-ConfigProperty -Object $thresholds -Name "perDrive"
 
     $automation = Get-ConfigProperty -Object $config -Name "automation"
+    $script:RetryEnabled = (Get-ConfigProperty $automation 'retryClosedApps') -eq $true
+    $script:TrackGrowth = (Get-ConfigProperty $automation 'trackFolderGrowth') -eq $true
     Set-SmartGuardSettingFromConfig -Name "StandardFreeGB" -Value (Get-ConfigProperty -Object $automation -Name "standardFreeGB") -Minimum 1
+    Set-SmartGuardSettingFromConfig -Name "DeepFreeGB" -Value (Get-ConfigProperty -Object $automation -Name "deepFreeGB") -Minimum 0
     Set-SmartGuardSettingFromConfig -Name "EmergencyFreeGB" -Value (Get-ConfigProperty -Object $automation -Name "emergencyFreeGB") -Minimum 1
     Set-SmartGuardSettingFromConfig -Name "LightCacheOlderThanDays" -Value (Get-ConfigProperty -Object $automation -Name "lightCacheOlderThanDays") -Minimum 0
     Set-SmartGuardSettingFromConfig -Name "StandardCacheOlderThanDays" -Value (Get-ConfigProperty -Object $automation -Name "standardCacheOlderThanDays") -Minimum 0
@@ -406,6 +414,18 @@ if ($null -ne $config) {
 }
 
 Set-ExcludedPaths -Paths $ExcludedPaths
+$policyPath = Join-Path $PSScriptRoot 'cache-policy.ps1'
+if (-not [IO.File]::Exists($policyPath)) { throw 'Missing cache-policy.ps1. Reopen KappaSweep to repair the engine.' }
+. $policyPath
+$script:PendingRoot = Join-Path $env:LOCALAPPDATA 'KappaSweep\Pending'
+if ($RetryClosedApps) {
+    if (-not $script:RetryEnabled -or -not [IO.Directory]::Exists($script:PendingRoot)) { exit 0 }
+    $AppCachesOnly = $true
+    $SmartGuard = $true
+}
+if ($AppCachesOnly -and ($null -eq $config -or $script:ConfigLoadWarning)) {
+    throw 'App-only cleanup requires a valid configuration.'
+}
 
 $LogDir = New-LogFolder -PreferredLogDir $LogDir
 $LogStamp = "{0:yyyy-MM-dd-HHmmss-fff}-pid{1}" -f (Get-Date), $PID
@@ -1087,11 +1107,11 @@ function Test-ShouldRunSmartGuard {
     $snapshot = Get-DriveSnapshot -Drive $Drive
     $script:LastGuardSnapshot = $snapshot
     if ($null -eq $snapshot) {
-        Write-Log "Smart guard could not read disk state, continuing with cleanup." "WARN"
-        return $true
+        Write-Log "Smart guard could not read disk state, skipping cleanup." "WARN"
+        return $false
     }
 
-    $freeGB = [Math]::Round($snapshot.FreeBytes / 1GB, 2)
+    $freeGB = $snapshot.FreeBytes / 1GB
     Write-Panel -Title "Disk Pressure" -Lines @(
         ("{0}: {1} free of {2} ({3}%)" -f $snapshot.Drive, (Format-ByteSize $snapshot.FreeBytes), (Format-ByteSize $snapshot.TotalBytes), $snapshot.FreePercent),
         ("threshold: below {0} GB or below {1}%" -f $MinimumFreeGB, $MinimumFreePercent)
@@ -1118,13 +1138,18 @@ function Set-SmartGuardTier {
         return
     }
 
-    $freeGB = [Math]::Round($Snapshot.FreeBytes / 1GB, 2)
+    $freeGB = $Snapshot.FreeBytes / 1GB
     $tier = "light"
     $effectiveTempDays = [Math]::Max($TempOlderThanDays, 1)
     $effectiveCacheDays = [Math]::Max($CacheOlderThanDays, $script:SmartGuardSettings.LightCacheOlderThanDays)
     if ($freeGB -lt $script:SmartGuardSettings.EmergencyFreeGB) {
         $tier = "emergency"
         $effectiveTempDays = 0
+        $effectiveCacheDays = 0
+    }
+    elseif ($freeGB -lt $script:SmartGuardSettings.DeepFreeGB) {
+        # Deep caches, not the weekly DISM job, and never fresh temp files.
+        $tier = "deep"
         $effectiveCacheDays = 0
     }
     elseif ($freeGB -lt $script:SmartGuardSettings.StandardFreeGB) {
@@ -1136,7 +1161,7 @@ function Set-SmartGuardTier {
     Set-Variable -Name "TempOlderThanDays" -Value $effectiveTempDays -Scope Script
     Set-Variable -Name "CacheOlderThanDays" -Value $effectiveCacheDays -Scope Script
     $script:SmartGuardTier = $tier
-    Write-Log "Smart guard tier: $tier. $($Snapshot.Drive) has $freeGB GB free; temp age=$effectiveTempDays day(s), cache age=$effectiveCacheDays day(s)."
+    Write-Log "Smart guard tier: $tier. $($Snapshot.Drive) has $([math]::Round($freeGB,2)) GB free; temp age=$effectiveTempDays day(s), cache age=$effectiveCacheDays day(s)."
     Write-Panel -Title "Pressure policy" -Lines @(
         ("tier: $tier"),
         ("temp: older than $effectiveTempDays day(s)"),
@@ -1328,7 +1353,8 @@ function Remove-OldContents {
     param(
         [string]$Label,
         [string]$Path,
-        [int]$OlderThanDays
+        [int]$OlderThanDays,
+        [string[]]$Processes = @()
     )
 
     if (-not (Test-SafeCleanupDirectory -Path $Path)) {
@@ -1371,81 +1397,82 @@ function Remove-OldContents {
         Write-Log "$actionVerb $Label older than $OlderThanDays day(s): $Path"
     }
 
+    # Keep one directory's enumerator per nesting level. Never follow junctions.
+    $stack = [Collections.Generic.Stack[object]]::new()
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $nextCheck = 0L
+    $visited = 0
     try {
-        $files = Get-ChildItem -LiteralPath $Path -File -Recurse -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -lt $cutoff -and -not (Test-ExcludedPath -Path $_.FullName) }
-    }
-    catch {
-        Write-Log "Could not enumerate files in $Path. $($_.Exception.Message)" "WARN"
-        Add-AdminRetryHint
-        Add-CleanupResult -Label $Label -Path $Path -Days $OlderThanDays -Bytes $targetBytes -Items $targetItems -Failures $targetFailures -Status "enumeration failed"
-        return
-    }
-
-    foreach ($file in $files) {
-        try {
-            $length = [int64]$file.Length
-            if ($DryRun) {
+        $stack.Push(@{ Dir=[IO.DirectoryInfo]::new($Path); Iterator=$null })
+        while ($stack.Count) {
+            if (++$visited -gt 150000 -or $watch.Elapsed.TotalSeconds -gt 45) {
+                Write-Log "Stopped at scan limit for $Label." "WARN"
+                $script:LockedItems++
+                break
+            }
+            if ($Processes -and $watch.ElapsedMilliseconds -ge $nextCheck) {
+                if (@(Get-RunningProcessNames $Processes).Count) {
+                    Write-Log "Application reopened; stopping $Label."
+                    $script:AppReopened = $true
+                    break
+                }
+                $nextCheck = $watch.ElapsedMilliseconds + 150
+            }
+            $frame = $stack.Peek()
+            try {
+                if ($null -eq $frame.Iterator) {
+                    if (-not (Test-PlainDirectory $frame.Dir.FullName)) { [void]$stack.Pop(); continue }
+                    $frame.Iterator = $frame.Dir.EnumerateFileSystemInfos().GetEnumerator()
+                }
+                $hasNext = $frame.Iterator.MoveNext()
+            } catch {
+                if ($frame.Iterator) { $frame.Iterator.Dispose() }
+                [void]$stack.Pop()
+                $script:LockedItems++
+                Write-Log "Skipped inaccessible directory for $Label. $_" "WARN"
+                continue
+            }
+            if (-not $hasNext) {
+                $frame.Iterator.Dispose()
+                [void]$stack.Pop()
+                if (-not $stack.Count -or $Processes -or $frame.Dir.LastWriteTime -ge $cutoff) { continue }
+                try {
+                    if (-not (Test-PlainDirectory $frame.Dir.FullName)) { continue }
+                    if ($DryRun) { continue }
+                    [IO.Directory]::Delete($frame.Dir.FullName, $false)
+                    $script:DeletedItems++
+                    $targetItems++
+                } catch [IO.IOException] { } # Nonempty or busy. Never remove recursively.
+                catch { $script:LockedItems++ }
+                continue
+            }
+            $file = $frame.Iterator.Current
+            if (($file.Attributes -band 1024) -or (Test-ExcludedPath $file.FullName)) { continue }
+            if ($file -is [IO.DirectoryInfo]) {
+                if ($stack.Count -lt 64) { $stack.Push(@{ Dir=$file; Iterator=$null }) }
+                continue
+            }
+            if ($file.LastWriteTime -ge $cutoff) { continue }
+            try {
+                $length = $file.Length
+                if ($DryRun) {
+                    $script:PotentialBytes += $length
+                    $script:PotentialItems++
+                } else {
+                    if (-not (Test-PlainDirectory $file.DirectoryName) -or ([IO.File]::GetAttributes($file.FullName) -band 1024)) { continue }
+                    [IO.File]::Delete($file.FullName)
+                    $script:DeletedBytes += $length
+                    $script:DeletedItems++
+                }
                 $targetBytes += $length
-                $targetItems += 1
-                $script:PotentialBytes += $length
-                $script:PotentialItems += 1
-                Write-Log "[dry-run] Would remove file: $($file.FullName)" -Detail
-                continue
+                $targetItems++
+            } catch {
+                $targetFailures++
+                Register-RemovalIssue -Label $Label -Path $file.FullName -ItemType "file" -Exception $_.Exception
             }
-
-            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
-            $targetBytes += $length
-            $targetItems += 1
-            $script:DeletedBytes += $length
-            $script:DeletedItems += 1
         }
-        catch {
-            $targetFailures += 1
-            Register-RemovalIssue -Label $Label -Path $file.FullName -ItemType "file" -Exception $_.Exception
-        }
-    }
-
-    try {
-        $directories = Get-ChildItem -LiteralPath $Path -Directory -Recurse -Force -ErrorAction SilentlyContinue |
-            Sort-Object { $_.FullName.Length } -Descending
-    }
-    catch {
-        Write-Log "Could not enumerate directories in $Path. $($_.Exception.Message)" "WARN"
-        Add-CleanupResult -Label $Label -Path $Path -Days $OlderThanDays -Bytes $targetBytes -Items $targetItems -Failures $targetFailures -Status "partial"
-        return
-    }
-
-    foreach ($directory in $directories) {
-        if (Test-ExcludedPath -Path $directory.FullName) {
-            continue
-        }
-
-        if ($directory.LastWriteTime -ge $cutoff) {
-            continue
-        }
-
-        try {
-            $firstChild = Get-ChildItem -LiteralPath $directory.FullName -Force -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($null -ne $firstChild) {
-                continue
-            }
-
-            if ($DryRun) {
-                $targetItems += 1
-                $script:PotentialItems += 1
-                Write-Log "[dry-run] Would remove empty folder: $($directory.FullName)" -Detail
-                continue
-            }
-
-            Remove-Item -LiteralPath $directory.FullName -Force -ErrorAction Stop
-            $targetItems += 1
-            $script:DeletedItems += 1
-        }
-        catch {
-            $targetFailures += 1
-            Register-RemovalIssue -Label $Label -Path $directory.FullName -ItemType "folder" -Exception $_.Exception
-        }
+    } finally {
+        foreach ($frame in $stack) { if ($frame.Iterator) { $frame.Iterator.Dispose() } }
     }
 
     if ($targetItems -gt 0) {
@@ -1516,7 +1543,7 @@ function Test-AppCacheCleanupAllowed {
 }
 
 function Test-BrowserCacheCleanupAllowed {
-    return (Test-AppCacheCleanupAllowed -App "browser" -Processes @("chrome", "msedge", "brave", "firefox") -ResultLabel "browser cache")
+    return (Test-AppCacheCleanupAllowed -App "browser" -Processes @("msedge", "brave", "firefox") -ResultLabel "browser cache")
 }
 
 function Add-WildcardTargets {
@@ -1627,19 +1654,13 @@ function Add-AppCacheTargets {
         [int]$Days
     )
 
-    if (Test-AppCacheCleanupAllowed -App "Discord" -Processes @("Discord") -ResultLabel "Discord cache") {
-        Add-DiscordCacheTargets -Targets $Targets -Days $Days
-    }
-    if (Test-AppCacheCleanupAllowed -App "Slack" -Processes @("Slack") -ResultLabel "Slack cache") {
+    if ($CleanSlackCache -and (Test-AppCacheCleanupAllowed -App "Slack" -Processes @("Slack") -ResultLabel "Slack cache")) {
         Add-SlackCacheTargets -Targets $Targets -Days $Days
     }
-    if (Test-AppCacheCleanupAllowed -App "Telegram Desktop" -Processes @("Telegram") -ResultLabel "Telegram Desktop cache") {
-        Add-TelegramCacheTargets -Targets $Targets -Days $Days
-    }
-    if (Test-AppCacheCleanupAllowed -App "Zoom" -Processes @("Zoom") -ResultLabel "Zoom cache") {
+    if ($CleanZoomCache -and (Test-AppCacheCleanupAllowed -App "Zoom" -Processes @("Zoom") -ResultLabel "Zoom cache")) {
         Add-ZoomCacheTargets -Targets $Targets -Days $Days
     }
-    if (Test-AppCacheCleanupAllowed -App "Microsoft Teams" -Processes @("Teams", "ms-teams") -ResultLabel "Microsoft Teams cache") {
+    if ($CleanTeamsCache -and (Test-AppCacheCleanupAllowed -App "Microsoft Teams" -Processes @("Teams", "ms-teams") -ResultLabel "Microsoft Teams cache")) {
         Add-TeamsCacheTargets -Targets $Targets -Days $Days
     }
     if (Test-AppCacheCleanupAllowed -App "Razer" -Processes @("RazerAppEngine", "RazerCentral", "razerwdl") -ResultLabel "Razer app cache") {
@@ -1656,6 +1677,11 @@ function Add-SystemCacheTargets {
     Add-Target -Targets $Targets -Label "Explorer thumbnail/icon cache" -Path (Join-Path $env:LOCALAPPDATA "Microsoft\Windows\Explorer") -Days $Days
     Add-Target -Targets $Targets -Label "user crash dumps" -Path (Join-Path $env:LOCALAPPDATA "CrashDumps") -Days $Days
     Add-Target -Targets $Targets -Label "Windows Prefetch" -Path (Join-Path $env:SystemRoot "Prefetch") -Days ([Math]::Max($Days, 7))
+    if (@(Get-RunningProcessNames @('gameoverlayui','gameoverlayui64','XCom2','Marvel-Win64-Shipping','MarvelRivals')).Count) {
+        Write-Log 'Skipped graphics caches while a game or Steam overlay is running.'
+        return
+    }
+    Add-Target -Targets $Targets -Label "DirectX shader cache" -Path (Join-Path $env:LOCALAPPDATA "D3DSCache") -Days $Days
     Add-Target -Targets $Targets -Label "NVIDIA DirectX cache" -Path (Join-Path $env:LOCALAPPDATA "NVIDIA\DXCache") -Days $Days
     Add-Target -Targets $Targets -Label "NVIDIA OpenGL cache" -Path (Join-Path $env:LOCALAPPDATA "NVIDIA\GLCache") -Days $Days
     Add-Target -Targets $Targets -Label "NVIDIA compute cache" -Path (Join-Path $env:LOCALAPPDATA "NVIDIA\ComputeCache") -Days $Days
@@ -1687,8 +1713,7 @@ function Add-GameCacheTargets {
     )
 
     $programFilesX86 = ${env:ProgramFiles(x86)}
-    if (-not [string]::IsNullOrWhiteSpace($programFilesX86) -and (Test-AppCacheCleanupAllowed -App "Steam" -Processes @("steam", "steamwebhelper") -ResultLabel "Steam cache")) {
-        Add-Target -Targets $Targets -Label "Steam http cache" -Path (Join-Path $programFilesX86 "Steam\appcache\httpcache") -Days $Days
+    if ($programFilesX86 -and -not @(Get-RunningProcessNames @('steam','steamwebhelper','gameoverlayui','gameoverlayui64','XCom2')).Count) {
         Add-Target -Targets $Targets -Label "Steam shader cache" -Path (Join-Path $programFilesX86 "Steam\steamapps\shadercache") -Days $Days
     }
 
@@ -1961,16 +1986,10 @@ if ($Analyze) {
     $DryRun = $true
 }
 
-if ($AggressiveSafe) {
-    Write-Log "Aggressive safe profile keeps program cache switches from config; it does not force every app cache on." -Detail
-}
-
-if ($CleanAppCaches) {
-    $CleanDiscordCache = $true
-    $CleanTelegramCache = $true
-    $CleanSlackCache = $true
-    $CleanTeamsCache = $true
-    $CleanZoomCache = $true
+$groups = @(Get-CacheGroups)
+if ($RetryClosedApps) {
+    $groups = @(Get-ReadyGroups $groups)
+    if (-not $groups.Count) { exit 0 }
 }
 
 if ([string]::IsNullOrWhiteSpace($ExtraPathsFile)) {
@@ -1987,6 +2006,21 @@ $driveThreshold = Get-PerDriveThreshold `
     -FallbackFreePercent $MinFreePercent
 $MinFreeGB = $driveThreshold.MinFreeGB
 $MinFreePercent = $driveThreshold.MinFreePercent
+
+if ($RetryClosedApps) {
+    $current = Get-DriveSnapshot $GuardDrive
+    if (-not $current -or ($current.FreeBytes -ge $MinFreeGB * 1GB -and $current.FreePercent -ge $MinFreePercent)) { exit 0 }
+}
+
+$acquired = $false
+$runLock = [Threading.Mutex]::new($false, ('Local\KappaSweep-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value))
+try {
+    $waitForDeep = $Deep -and -not ($SmartGuard -or $DryRun -or $AppCachesOnly)
+    $acquired = Enter-CleanupLock $runLock $waitForDeep
+    if (-not $acquired) {
+        if ($waitForDeep) { exit 1 }
+        exit 0
+    }
 
 $modeName = if ($Analyze) {
     "analyze"
@@ -2023,36 +2057,36 @@ if ($SmartGuard) {
     }
 
     if (-not $shouldRunSmartGuard) {
+        if (-not $AppCachesOnly) { Save-FolderHistory $groups $script:LastGuardSnapshot }
         Write-Panel -Title "Done" -Lines @("No cleanup needed right now.")
         exit 0
     }
 
     Set-SmartGuardTier -Snapshot $script:LastGuardSnapshot
-    if ($ScheduledGuard) {
+    if ($ScheduledGuard -and -not $DryRun -and -not $AppCachesOnly) {
         Save-ScheduledGuardState
     }
 }
 
 $startSnapshot = Get-DriveSnapshot -Drive $GuardDrive
+if (-not $RetryClosedApps) { Save-FolderHistory $groups $startSnapshot }
+Invoke-CacheGroups $groups $CacheOlderThanDays
 
+function Add-GeneralTargets($targets) {
 Invoke-PreflightCheck
 
-$targets = New-Object System.Collections.ArrayList
 Add-Target -Targets $targets -Label "user temp" -Path $env:TEMP -Days $TempOlderThanDays
 Add-Target -Targets $targets -Label "local app temp" -Path (Join-Path $env:LOCALAPPDATA "Temp") -Days $TempOlderThanDays
 Add-Target -Targets $targets -Label "Windows temp" -Path (Join-Path $env:SystemRoot "Temp") -Days $TempOlderThanDays
 Add-Target -Targets $targets -Label "Windows error reports" -Path (Join-Path $env:LOCALAPPDATA "Microsoft\Windows\WER") -Days $CacheOlderThanDays
-Add-Target -Targets $targets -Label "DirectX shader cache" -Path (Join-Path $env:LOCALAPPDATA "D3DSCache") -Days $CacheOlderThanDays
 Add-SystemCacheTargets -Targets $targets -Days $CacheOlderThanDays
 
 if ($Deep) {
     Add-Target -Targets $targets -Label "Windows Update download cache" -Path (Join-Path $env:SystemRoot "SoftwareDistribution\Download") -Days $CacheOlderThanDays
-    Add-Target -Targets $targets -Label "Delivery Optimization cache" -Path (Join-Path $env:ProgramData "Microsoft\Windows\DeliveryOptimization\Cache") -Days $CacheOlderThanDays
 }
 
 if ($CleanBrowserCaches -and (Test-BrowserCacheCleanupAllowed)) {
     Add-WildcardTargets -Targets $targets -Label "Microsoft Edge cache" -Pattern (Join-Path $env:LOCALAPPDATA "Microsoft\Edge\User Data\*\Cache\Cache_Data") -Days $CacheOlderThanDays
-    Add-WildcardTargets -Targets $targets -Label "Google Chrome cache" -Pattern (Join-Path $env:LOCALAPPDATA "Google\Chrome\User Data\*\Cache\Cache_Data") -Days $CacheOlderThanDays
     Add-WildcardTargets -Targets $targets -Label "Brave cache" -Pattern (Join-Path $env:LOCALAPPDATA "BraveSoftware\Brave-Browser\User Data\*\Cache\Cache_Data") -Days $CacheOlderThanDays
     Add-WildcardTargets -Targets $targets -Label "Firefox cache" -Pattern (Join-Path $env:LOCALAPPDATA "Mozilla\Firefox\Profiles\*\cache2\entries") -Days $CacheOlderThanDays
 }
@@ -2065,16 +2099,6 @@ if ($CleanAppCaches) {
     Add-AppCacheTargets -Targets $targets -Days $CacheOlderThanDays
 }
 else {
-    if ($CleanDiscordCache) {
-        if (Test-AppCacheCleanupAllowed -App "Discord" -Processes @("Discord") -ResultLabel "Discord cache") {
-            Add-DiscordCacheTargets -Targets $targets -Days $CacheOlderThanDays
-        }
-    }
-    if ($CleanTelegramCache) {
-        if (Test-AppCacheCleanupAllowed -App "Telegram Desktop" -Processes @("Telegram") -ResultLabel "Telegram Desktop cache") {
-            Add-TelegramCacheTargets -Targets $targets -Days $CacheOlderThanDays
-        }
-    }
     if ($CleanSlackCache) {
         if (Test-AppCacheCleanupAllowed -App "Slack" -Processes @("Slack") -ResultLabel "Slack cache") {
             Add-SlackCacheTargets -Targets $targets -Days $CacheOlderThanDays
@@ -2108,6 +2132,10 @@ if ($CleanExtraPaths) {
     Add-ExtraPathTargets -Targets $targets -PathFile $ExtraPathsFile -Days $CacheOlderThanDays
 }
 
+}
+
+$targets = New-Object System.Collections.ArrayList
+if (-not $AppCachesOnly) { Add-GeneralTargets $targets }
 $seen = @{}
 foreach ($target in $targets) {
     if ([string]::IsNullOrWhiteSpace($target.Path)) {
@@ -2130,7 +2158,7 @@ foreach ($target in $targets) {
     Remove-OldContents -Label $target.Label -Path $target.Path -OlderThanDays $target.Days
 }
 
-if ($CleanNvidiaInstallers) {
+if ($CleanNvidiaInstallers -and -not $AppCachesOnly) {
     try {
         . (Join-Path $PSScriptRoot 'nvidia-installer-cache.ps1')
         foreach ($result in (Invoke-NvidiaInstallerCache -Apply:(-not $DryRun) -ExcludedPaths $script:ExcludedPaths)) {
@@ -2154,10 +2182,14 @@ if ($CleanNvidiaInstallers) {
     }
 }
 
-Invoke-RegistryCleanup
-Invoke-RecycleBinCleanup
-Invoke-DismComponentCleanup
+if (-not $AppCachesOnly) {
+    Invoke-DeliveryCache
+    Invoke-RegistryCleanup
+    Invoke-RecycleBinCleanup
+    Invoke-DismComponentCleanup
+}
 
+if (-not $AppCachesOnly -and -not $DryRun) {
 try {
     $logCutoff = (Get-Date).AddDays(-[Math]::Abs($LogRetentionDays))
     Get-ChildItem -LiteralPath $LogDir -Filter "cleanup-*.log" -File -ErrorAction SilentlyContinue |
@@ -2166,6 +2198,8 @@ try {
 }
 catch {
     Write-Log "Could not rotate old logs. $($_.Exception.Message)" "WARN"
+}
+
 }
 
 $endSnapshot = Get-DriveSnapshot -Drive $GuardDrive
@@ -2218,3 +2252,7 @@ if ($script:FailedItems -gt 0) {
 }
 
 exit 0
+} finally {
+    if ($acquired) { $runLock.ReleaseMutex() }
+    $runLock.Dispose()
+}

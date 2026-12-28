@@ -17,7 +17,7 @@ Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 
-$script:KappaSweepVersion = "1.3.3"
+$script:KappaSweepVersion = "1.3.4"
 $script:PowerShellPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
 $script:ConfigPath = Join-Path $PSScriptRoot "kappasweep-config.json"
 $script:ActiveProcess = $null
@@ -528,6 +528,10 @@ function Get-CleanupRunSummaries {
 function Get-ScheduleHealth {
     $taskPath = '\Codex Windows Cleanup\'
     $expectedNames = @('Pressure Guard', 'Startup Guard', 'Deep Weekly')
+    $autoConfig = Get-ConfigValue -Object $script:Config -Name 'automation' -Fallback $null
+    if (Get-ConfigValue -Object $autoConfig -Name 'retryClosedApps' -Fallback $false) {
+        $expectedNames += 'Closed App Retry'
+    }
     $expectedScript = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'cleanup-windows.ps1'))
     $missing = New-Object System.Collections.ArrayList
     $pathProblems = New-Object System.Collections.ArrayList
@@ -585,7 +589,7 @@ function Get-ScheduleHealth {
         return [pscustomobject]@{ IsHealthy = $false; Summary = 'Есть задача с кодом ошибки.'; Detail = 'Проверь журналы и переустанови задачу: ' + (($resultProblems | Select-Object -Unique) -join ', ') + '.'; LastRun = $lastRunValue; NextRun = $nextRunValue }
     }
 
-    return [pscustomobject]@{ IsHealthy = $true; Summary = 'Задачи подключены к текущему движку.'; Detail = 'Путь всех трёх задач совпадает с текущим KappaSweepData.'; LastRun = $lastRunValue; NextRun = $nextRunValue }
+    return [pscustomobject]@{ IsHealthy = $true; Summary = 'Задачи подключены к текущему движку.'; Detail = 'Пути задач совпадают с текущим KappaSweepData.'; LastRun = $lastRunValue; NextRun = $nextRunValue }
 }
 
 function Refresh-Summary {

@@ -32,6 +32,7 @@ if (Test-Path -LiteralPath $encodingHelper -PathType Leaf) {
 }
 
 $script:CliParameters = @{}
+$retryClosedApps = $false
 foreach ($key in $PSBoundParameters.Keys) {
     $script:CliParameters[$key] = $true
 }
@@ -122,6 +123,7 @@ if (-not [string]::IsNullOrWhiteSpace($ConfigPath) -and (Test-Path -LiteralPath 
     $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
 
     $schedule = Get-ConfigProperty -Object $config -Name "schedule"
+    $retryClosedApps = (Get-ConfigProperty (Get-ConfigProperty $config 'automation') 'retryClosedApps') -eq $true
     Set-StringFromConfig -Name "GuardStart" -Value (Get-ConfigProperty -Object $schedule -Name "guardStart")
     Set-IntFromConfig -Name "GuardEveryHours" -Value (Get-ConfigProperty -Object $schedule -Name "guardEveryHours")
     Set-StringFromConfig -Name "DeepWeekly" -Value (Get-ConfigProperty -Object $schedule -Name "deepWeekly")
@@ -170,22 +172,14 @@ $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $powershellPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
 $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
 
-try {
-    Get-ScheduledTask -TaskPath $taskPath -ErrorAction SilentlyContinue |
-        Where-Object { $_.TaskName -in @('Pressure Guard', 'Startup Guard', 'Deep Weekly') } |
-        Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
-}
-catch {
-    Write-Warning "Could not clear old tasks under $taskPath. $($_.Exception.Message)"
-}
-
 function Register-CleanupTask {
     param(
         [string]$Name,
         [Microsoft.Management.Infrastructure.CimInstance[]]$Trigger,
         [string]$CleanupArgs,
         [string]$Description,
-        [TimeSpan]$ExecutionTimeLimit
+        [TimeSpan]$ExecutionTimeLimit,
+        $RunAs = $principal
     )
 
     $configArg = ""
@@ -202,7 +196,7 @@ function Register-CleanupTask {
         -MultipleInstances IgnoreNew `
         -Hidden `
         -ExecutionTimeLimit $ExecutionTimeLimit
-    $task = New-ScheduledTask -Action $action -Trigger $Trigger -Settings $settings -Principal $principal -Description $Description
+    $task = New-ScheduledTask -Action $action -Trigger $Trigger -Settings $settings -Principal $RunAs -Description $Description
     Register-ScheduledTask -TaskPath $taskPath -TaskName $Name -InputObject $task -Force | Out-Null
     Write-Host "Registered: $taskPath$Name"
 }
@@ -282,6 +276,11 @@ $guardTriggers = New-DailyGuardTriggers -StartAt $GuardStart -EveryHours $GuardE
 $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -RandomDelay (New-TimeSpan -Minutes 5)
 $deepTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $DeepDay -At $DeepWeekly -RandomDelay (New-TimeSpan -Minutes 40)
 
+# Resolve features at run time, so that disabling a switch also affects installed tasks.
+if ($ConfigPath -and -not ($script:CliParameters.Keys | Where-Object { $_ -match 'Caches?$|Registry|ExtraPaths|RecycleBin' })) {
+    $optionalArgs = ""
+}
+
 Register-CleanupTask `
     -Name "Pressure Guard" `
     -Trigger $guardTriggers `
@@ -302,6 +301,16 @@ Register-CleanupTask `
     -CleanupArgs "-Deep -AggressiveSafe -TempOlderThanDays 1 -CacheOlderThanDays 0$optionalArgs" `
     -Description "Weekly deeper cleanup including Windows component cleanup." `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 45)
+
+if ($retryClosedApps) {
+    $retryTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(10) -RepetitionInterval (New-TimeSpan -Minutes 10)
+    $limited = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    Register-CleanupTask -Name "Closed App Retry" -Trigger $retryTrigger -CleanupArgs "-RetryClosedApps" `
+        -Description "Retry only pending caches after their applications close, subject to current disk thresholds." `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -RunAs $limited
+} elseif (Get-ScheduledTask -TaskPath $taskPath -TaskName 'Closed App Retry' -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskPath $taskPath -TaskName 'Closed App Retry' -Confirm:$false
+}
 
 Write-Host ""
 Write-Host "Done. Tasks run as: $currentUser"
